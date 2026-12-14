@@ -85,6 +85,7 @@ const dom = {
 
   successEmail: $("success-email"),
   successKey: $("success-key"),
+  successVerifyVia: $("success-verify-via"),
   successTime: $("success-time"),
   errorMessage: $("error-message"),
   loginLogPanel: $("login-log-panel"),
@@ -709,6 +710,12 @@ function onTokenSaved(data) {
   clearSessionStorage();
   dom.successEmail.textContent = data.email || state.email || "—";
   dom.successKey.textContent = data.key || "—";
+  if (dom.successVerifyVia) {
+    const viaVerify2 = Boolean(data.verifiedThroughVerifyUrl || data.verifiedVia === "verify_url_2");
+    dom.successVerifyVia.textContent = viaVerify2
+      ? "Verified via URL #2 (verify_url_2)"
+      : "Direct (no URL #2 needed)";
+  }
   dom.successTime.textContent = formatTimestamp(data.savedAt);
   dom.btnSubmitCode.disabled = false;
   dom.btnPasteConfirm.disabled = false;
@@ -1016,6 +1023,26 @@ function updateFilterUI() {
   }
 }
 
+function renderTokenStatusBadge(t) {
+  if (t.verified === true) {
+    if (t.verifiedThroughVerifyUrl || t.verifiedVia === "verify_url_2") {
+      return '<span class="badge badge-success" title="Verified after completing Google Verification URL #2">Verified (URL #2)</span>';
+    }
+    return '<span class="badge badge-success" title="Passed eligibility directly">Verified (Direct)</span>';
+  }
+  if (t.eligibilityStatus === "verification_required") {
+    return '<span class="badge badge-warning" title="Requires Google Verification URL #2">Pending Verify (#2)</span>';
+  }
+  if (t.eligibilityStatus === "ineligible" || t.eligibilityStatus === "error") {
+    const reason = t.eligibilityReason ? ` (${escapeHtml(t.eligibilityReason)})` : "";
+    return `<span class="badge badge-danger" title="Ineligible / Error${reason}">Ineligible / Error</span>`;
+  }
+  if (t.verified === false) {
+    return '<span class="badge badge-info">Unverified</span>';
+  }
+  return '<span class="badge badge-info">Legacy</span>';
+}
+
 function renderTokensTable() {
   updateFilterUI();
   const f = getTokenFilters();
@@ -1036,7 +1063,7 @@ function renderTokensTable() {
   updateSortIndicators();
 
   if (!list.length) {
-    dom.tokensBody.innerHTML = '<tr><td colspan="5" class="text-center text-muted">No matching tokens.</td></tr>';
+    dom.tokensBody.innerHTML = '<tr><td colspan="6" class="text-center text-muted">No matching tokens.</td></tr>';
     return;
   }
 
@@ -1044,6 +1071,7 @@ function renderTokensTable() {
 <tr>
 <td class="primary-col">${escapeHtml(t.email || "—")}</td>
 <td class="text-mono">${escapeHtml(t.key || "—")}</td>
+<td>${renderTokenStatusBadge(t)}</td>
 <td>${formatTimestamp(t.createdAt)}</td>
 <td>${formatTimestamp(t.updatedAt)}</td>
 <td><div class="token-actions"><button class="btn-secondary token-action-btn token-relogin-btn" data-token-action="relogin" data-token-email="${escapeHtml(t.email || "")}">ReLogin</button><button class="btn-light token-action-btn" data-token-action="json" data-token-key="${escapeHtml(t.key)}">JSON</button><button class="btn-light token-action-btn" data-token-action="raw" data-token-key="${escapeHtml(t.key)}">Raw</button><button class="btn-light token-action-btn" data-token-action="base64" data-token-key="${escapeHtml(t.key)}">Base64</button><button class="btn-light token-action-btn" data-token-action="decode" data-token-key="${escapeHtml(t.key)}">Decode</button></div></td>
@@ -1052,7 +1080,7 @@ function renderTokensTable() {
 
 async function loadTokens() {
   state.tokenDetails.clear();
-  dom.tokensBody.innerHTML = '<tr><td colspan="5" class="text-center text-muted">Loading…</td></tr>';
+  dom.tokensBody.innerHTML = '<tr><td colspan="6" class="text-center text-muted">Loading…</td></tr>';
   dom.tokenDetailPanel.classList.add("hidden");
   try {
     const res = await fetch("/api/tokens");
@@ -1060,12 +1088,12 @@ async function loadTokens() {
     if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
     state.tokenRows = Array.isArray(json.tokens) ? json.tokens : [];
     if (!state.tokenRows.length) {
-      dom.tokensBody.innerHTML = '<tr><td colspan="5" class="text-center text-muted">No tokens saved yet.</td></tr>';
+      dom.tokensBody.innerHTML = '<tr><td colspan="6" class="text-center text-muted">No tokens saved yet.</td></tr>';
       return;
     }
     renderTokensTable();
   } catch (err) {
-    dom.tokensBody.innerHTML = `<tr><td colspan="5" class="text-center text-danger">${escapeHtml(err.message)}</td></tr>`;
+    dom.tokensBody.innerHTML = `<tr><td colspan="6" class="text-center text-danger">${escapeHtml(err.message)}</td></tr>`;
   }
 }
 
@@ -1082,6 +1110,21 @@ function tokenPayload(detail, action) {
   if (action === "raw") return detail.raw || "";
   if (action === "base64") return detail.base64 || "";
   if (action === "decode") return detail.base64Decoded || decodeBase64Utf8(detail.base64 || "");
+  if (!detail.hasToken) {
+    return JSON.stringify({
+      email: detail.email,
+      key: detail.key,
+      verified: detail.verified,
+      eligibilityStatus: detail.eligibilityStatus,
+      eligibilityReason: detail.eligibilityReason,
+      verifiedVia: detail.verifiedVia,
+      verifiedThroughVerifyUrl: detail.verifiedThroughVerifyUrl,
+      verificationRequiredAt: detail.verificationRequiredAt,
+      verifiedAt: detail.verifiedAt,
+      verifyUrl: detail.verifyUrl,
+      hasToken: false,
+    }, null, 2);
+  }
   return JSON.stringify(detail.parsed || {}, null, 2);
 }
 
@@ -1103,6 +1146,11 @@ async function handleTokenAction(key, action) {
   try {
     const detail = await fetchTokenDetail(key);
     const text = tokenPayload(detail, action);
+    if (!detail.hasToken && action !== "json") {
+      showTokenPreview(detail, action, "");
+      toast("Chưa có token payload (tài khoản đang chờ Verify URL #2 hoặc chưa đủ điều kiện)", "warning");
+      return;
+    }
     showTokenPreview(detail, action, text);
     await copyText(text, action === "decode" ? "Base64 decoded token" : `${action.toUpperCase()} token`);
   } catch (err) {

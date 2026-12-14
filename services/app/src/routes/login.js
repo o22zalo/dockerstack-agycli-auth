@@ -104,6 +104,46 @@ function errorMessageForReason(reason) {
   }
 }
 
+async function recordVerificationRequiredInRtdb(sessionId, session, verifyUrl) {
+  if (!session || !session.email) return;
+  const targetUrl = verifyUrl || session.verifyUrl || null;
+  if (session.rtdbVerifyRecordedUrl === targetUrl && session.rtdbVerifyRecorded) return;
+  session.rtdbVerifyRecorded = true;
+  session.rtdbVerifyRecordedUrl = targetUrl;
+  try {
+    const key = await firebase.saveTokenStatus(session.email, sessionId, {
+      verified: false,
+      eligibilityStatus: 'verification_required',
+      eligibilityReason: null,
+      verifyUrl: targetUrl,
+      verificationRequiredAt: Date.now(),
+      verifiedVia: null,
+      verifiedThroughVerifyUrl: false,
+    });
+    emitAuthLog(sessionId, 'info', `Recorded unverified status (verification_required) to RTDB (/tokens/${key}).`);
+  } catch (err) {
+    emitAuthLog(sessionId, 'warning', `Failed to record verification_required to RTDB: ${err.message}`);
+  }
+}
+
+async function recordIneligibleStatusInRtdb(sessionId, session, reason) {
+  if (!session || !session.email || !reason || reason === 'agy_binary_missing') return;
+  // Never overwrite a verification_required record with a later transient error.
+  if (session.status === 'verification_required' || session.hadVerifyUrl) return;
+  const eligibilityStatus = (
+    reason === 'eligibility_location_unsupported' || reason === 'eligibility_failed_without_verify_url'
+  ) ? 'ineligible' : 'error';
+  try {
+    await firebase.saveTokenStatus(session.email, sessionId, {
+      verified: false,
+      eligibilityStatus,
+      eligibilityReason: reason,
+    });
+  } catch (err) {
+    emitAuthLog(sessionId, 'warning', `Failed to record ${eligibilityStatus} status to RTDB: ${err.message}`);
+  }
+}
+
 async function finalizeVerifiedSession(sessionId) {
   const session = sessions.getSession(sessionId);
   if (!session || session.finalizing || session.status === 'success') return;
@@ -119,6 +159,23 @@ async function finalizeVerifiedSession(sessionId) {
       if (!credentialOk) throw new Error('Credential disappeared before final save.');
       session.credentialReady = true;
     }
+
+    const priorStatus = await firebase.getTokenStatus(session.email).catch(() => null);
+    const priorPendingVerify = Boolean(
+      priorStatus
+      && priorStatus.verified !== true
+      && (
+        priorStatus.eligibilityStatus === 'verification_required'
+        || Boolean(priorStatus.verificationRequiredAt)
+      ),
+    );
+    const verifiedThroughVerifyUrl = Boolean(
+      session.hadVerifyUrl
+      || session.verifyUrl
+      || priorPendingVerify,
+    );
+    const verifiedVia = verifiedThroughVerifyUrl ? 'verify_url_2' : 'direct';
+    const verifiedAt = Date.now();
 
     emitAuthLog(sessionId, 'info', 'Reading verified credential file from container.');
     const raw = await docker.readCredentialFile(docker.CONFIG.containerName);
@@ -145,19 +202,37 @@ async function finalizeVerifiedSession(sessionId) {
       }
     }
 
-    emitAuthLog(sessionId, 'info', `Saving verified token for ${session.email} to Firebase.`);
-    const key = await firebase.saveToken(session.email, raw, sessionId);
+    emitAuthLog(sessionId, 'info', `Saving verified token (${verifiedVia}) for ${session.email} to Firebase.`);
+    const key = await firebase.saveToken(session.email, raw, sessionId, {
+      verified: true,
+      eligibilityStatus: 'verified',
+      eligibilityReason: null,
+      verifyUrl: null,
+      verifiedVia,
+      verifiedThroughVerifyUrl,
+      verifiedAt,
+    });
 
     const tokenSavedEvent = {
       type: 'token_saved',
       email: session.email,
       key,
       verified: true,
-      savedAt: Date.now(),
+      eligibilityStatus: 'verified',
+      verifiedVia,
+      verifiedThroughVerifyUrl,
+      verifiedAt,
+      savedAt: verifiedAt,
       snapshot: snapshotReport,
     };
     session.lastTokenSaved = tokenSavedEvent;
-    sessions.updateStatus(sessionId, 'success', { key, verified: true, savedAt: tokenSavedEvent.savedAt });
+    sessions.updateStatus(sessionId, 'success', {
+      key,
+      verified: true,
+      verifiedVia,
+      verifiedThroughVerifyUrl,
+      savedAt: tokenSavedEvent.savedAt,
+    });
     sessions.emitSSE(sessionId, tokenSavedEvent);
 
     await docker.cleanupFifo(docker.CONFIG.containerName, session.fifoPath).catch(() => {});
@@ -219,9 +294,15 @@ function handleFlowStatus(sessionId, session, value) {
 
 function handleFlowError(sessionId, session, reason) {
   if (session.status === 'success') return;
+  if (session.status === 'verification_required' && reason === 'credential_missing_or_expired') {
+    // agy 1.5.30 Select plan prints URL #2 without writing a credential file yet;
+    // never overwrite verification_required with credential_missing_or_expired.
+    return;
+  }
   session.eligibilityStatus = 'error';
   session.eligibilityReason = reason;
   const message = errorMessageForReason(reason);
+  void recordIneligibleStatusInRtdb(sessionId, session, reason);
 
   if (reason === 'oauth_token_exchange_failed' || reason === 'agy_binary_missing') {
     sessions.updateStatus(sessionId, 'error');
@@ -274,12 +355,14 @@ function captureVerifyUrl(sessionId, session, rawUrl) {
   if (!isGoogleVerifyUrl(cleaned)) return;
   const changed = session.verifyUrl !== cleaned;
   session.verifyUrl = cleaned;
+  session.hadVerifyUrl = true;
   session.eligibilityStatus = 'verification_required';
   sessions.updateStatus(sessionId, 'verification_required', { verifyUrl: cleaned });
   sessions.refreshSessionTimeout(sessionId, sessions.VERIFICATION_SESSION_TIMEOUT_MS);
   if (changed) {
     sessions.emitSSE(sessionId, { type: 'verify_url', url: cleaned });
     emitAuthLog(sessionId, 'warning', 'AGY requires account verification; official URL #2 captured.');
+    void recordVerificationRequiredInRtdb(sessionId, session, cleaned);
   }
 }
 
@@ -586,11 +669,29 @@ router.post('/submit-code', async (req, res) => {
   sessions.updateStatus(sessionId, 'credential_wait');
   const ok = await docker.waitForCredential(docker.CONFIG.containerName, undefined, undefined, undefined, () => {
     const s = sessions.getSession(sessionId);
-    return !!(s && (s.status === 'error' || s.eligibilityReason));
+    return !!(s && (
+      s.status === 'error'
+      || s.status === 'verification_required'
+      || s.eligibilityReason
+      || s.verifyUrl
+    ));
   });
   if (!ok) {
     const s = sessions.getSession(sessionId);
+    if (s && (s.status === 'verification_required' || s.verifyUrl)) {
+      await recordVerificationRequiredInRtdb(sessionId, s, s.verifyUrl);
+      return res.json({
+        success: true,
+        stage: 'verification_required',
+        credentialReady: false,
+        tokenSaved: false,
+        verifyUrl: s.verifyUrl || null,
+      });
+    }
     const driverReason = s ? s.eligibilityReason : null;
+    if (driverReason) {
+      await recordIneligibleStatusInRtdb(sessionId, s, driverReason);
+    }
     const message = driverReason
       ? errorMessageForReason(driverReason)
       : 'Credential file did not appear in time. Code may be wrong/expired or PKCE session mismatched.';
@@ -605,7 +706,10 @@ router.post('/submit-code', async (req, res) => {
   try {
     emitAuthLog(sessionId, 'info', `Reading credential file from container & saving token to Firebase RTDB.`);
     const raw = await docker.readCredentialFile(docker.CONFIG.containerName);
-    const key = await firebase.saveToken(session.email, raw, sessionId, { verified: false });
+    const key = await firebase.saveToken(session.email, raw, sessionId, {
+      verified: false,
+      eligibilityStatus: 'checking_eligibility',
+    });
     session.tokenSaved = true;
     session.tokenKey = key;
     const tokenSavedEvent = {

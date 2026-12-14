@@ -225,6 +225,58 @@ async function saveToken(email, rawContent, sessionId, extra = {}) {
 }
 
 /**
+ * Persist status/metadata for an email (even before a credential file exists,
+ * e.g. agy 1.5.30 Select plan -> verification_required or ineligible).
+ * Never overwrites an existing raw/base64/parsed token payload.
+ */
+async function saveTokenStatus(email, sessionId, statusFields = {}) {
+  init();
+  const key = sanitizeEmail(email);
+  if (!key) throw new Error('Invalid email');
+
+  const ref = admin.database().ref(`tokens/${key}`);
+  const snap = await ref.once('value');
+  const now = Date.now();
+
+  const data = {
+    email,
+    updatedAt: now,
+    lastSessionId: sessionId || null,
+    ...statusFields,
+  };
+  if (!snap.exists()) data.createdAt = now;
+
+  await ref.update(data);
+  log.info(`Saved token status for ${email} → /tokens/${key} (${statusFields.eligibilityStatus || 'unknown'})`);
+  return key;
+}
+
+/**
+ * Read current verification/eligibility metadata for an email from RTDB.
+ */
+async function getTokenStatus(email) {
+  init();
+  const key = sanitizeEmail(email);
+  if (!key) return null;
+
+  const snap = await admin.database().ref(`tokens/${key}`).once('value');
+  if (!snap.exists()) return null;
+  const val = snap.val() || {};
+  return {
+    key,
+    exists: true,
+    verified: val.verified ?? null,
+    eligibilityStatus: val.eligibilityStatus || null,
+    eligibilityReason: val.eligibilityReason || null,
+    verifiedVia: val.verifiedVia || null,
+    verifiedThroughVerifyUrl: Boolean(val.verifiedThroughVerifyUrl),
+    verificationRequiredAt: val.verificationRequiredAt || null,
+    verifiedAt: val.verifiedAt || null,
+    hasToken: Boolean(val.raw || val.base64),
+  };
+}
+
+/**
  * List token metadata only — never expose raw/parsed payloads via this method.
  */
 async function listTokens() {
@@ -236,6 +288,15 @@ async function listTokens() {
     email: val.email,
     createdAt: val.createdAt || null,
     updatedAt: val.updatedAt || null,
+    verified: val.verified ?? null,
+    eligibilityStatus: val.eligibilityStatus || null,
+    eligibilityReason: val.eligibilityReason || null,
+    verifiedVia: val.verifiedVia || null,
+    verifiedThroughVerifyUrl: Boolean(val.verifiedThroughVerifyUrl),
+    verificationRequiredAt: val.verificationRequiredAt || null,
+    verifiedAt: val.verifiedAt || null,
+    verifyUrl: val.verifyUrl || null,
+    hasToken: Boolean(val.raw || val.base64),
   })).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 }
 
@@ -268,6 +329,15 @@ async function getTokenDetail(key) {
     createdAt: val.createdAt || null,
     updatedAt: val.updatedAt || null,
     lastSessionId: val.lastSessionId || null,
+    verified: val.verified ?? null,
+    eligibilityStatus: val.eligibilityStatus || null,
+    eligibilityReason: val.eligibilityReason || null,
+    verifiedVia: val.verifiedVia || null,
+    verifiedThroughVerifyUrl: Boolean(val.verifiedThroughVerifyUrl),
+    verificationRequiredAt: val.verificationRequiredAt || null,
+    verifiedAt: val.verifiedAt || null,
+    verifyUrl: val.verifyUrl || null,
+    hasToken: Boolean(raw || base64),
     raw,
     parsed,
     base64,
@@ -300,10 +370,18 @@ async function restoreTokensBackup(tokensMap) {
       createdAt: Number(val.createdAt) || now,
       updatedAt: Number(val.updatedAt) || now,
       lastSessionId: val.lastSessionId || null,
+      ...(val.verified !== undefined ? { verified: val.verified } : {}),
+      ...(val.eligibilityStatus ? { eligibilityStatus: val.eligibilityStatus } : {}),
+      ...(val.eligibilityReason ? { eligibilityReason: val.eligibilityReason } : {}),
+      ...(val.verifiedVia ? { verifiedVia: val.verifiedVia } : {}),
+      ...(val.verifiedThroughVerifyUrl !== undefined ? { verifiedThroughVerifyUrl: Boolean(val.verifiedThroughVerifyUrl) } : {}),
+      ...(val.verificationRequiredAt ? { verificationRequiredAt: val.verificationRequiredAt } : {}),
+      ...(val.verifiedAt ? { verifiedAt: val.verifiedAt } : {}),
+      ...(val.verifyUrl ? { verifyUrl: val.verifyUrl } : {}),
     };
   }
   await admin.database().ref('tokens').set(normalized);
   return Object.keys(normalized).length;
 }
 
-module.exports = { init, isReady, saveToken, listTokens, getTokenDetail, exportTokensBackup, restoreTokensBackup, getConfigStatus, getEnv };
+module.exports = { init, isReady, saveToken, saveTokenStatus, getTokenStatus, listTokens, getTokenDetail, exportTokensBackup, restoreTokensBackup, getConfigStatus, getEnv };

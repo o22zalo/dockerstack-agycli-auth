@@ -767,11 +767,43 @@ async function cleanupFifo(containerName, fifoPath) {
 
 // ─── Credential management ────────────────────────────────────────────────────
 
+function getCredentialCandidatePaths(credentialPath = CONFIG.credentialPath) {
+  const primary = credentialPath || CONFIG.credentialPath;
+  const dir = path.posix.dirname(primary);
+  const base = path.posix.basename(primary);
+  const candidates = [
+    path.posix.join(dir, `${base}-unified`),
+    primary,
+    path.posix.join(dir, "antigravity-oauth-token-unified"),
+    path.posix.join(dir, "antigravity-oauth-token"),
+    path.posix.join(dir, "antigravity-unified-oauth-token"),
+    path.posix.join(dir, "antigravity-unified"),
+  ];
+  return [...new Set(candidates)];
+}
+
+function getCredentialResetPaths(credentialPath = CONFIG.credentialPath) {
+  const primary = credentialPath || CONFIG.credentialPath;
+  const dir = path.posix.dirname(primary);
+  const base = path.posix.basename(primary);
+  const candidates = getCredentialCandidatePaths(primary);
+  const flags = [
+    path.posix.join(dir, `${base}-unified-session`),
+    path.posix.join(dir, "antigravity-oauth-token-unified-session"),
+    path.posix.join(dir, "antigravity-unified-session"),
+  ];
+  return [...new Set([...candidates, ...flags])];
+}
+
 function _credentialExists(containerName, credentialPath) {
+  const paths = getCredentialCandidatePaths(credentialPath);
+  const quoted = paths.map(shellQuote).join(" ");
   return new Promise((resolve) => {
-    const p = spawn("docker", ["exec", "-e", `AGY_CREDENTIAL_PATH=${credentialPath}`, containerName, "sh", "-lc", 'test -s "$AGY_CREDENTIAL_PATH"'], {
-      stdio: ["ignore", "ignore", "ignore"],
-    });
+    const p = spawn(
+      "docker",
+      ["exec", containerName, "sh", "-lc", `for f in ${quoted}; do [ -s "$f" ] && exit 0; done; exit 1`],
+      { stdio: ["ignore", "ignore", "ignore"] },
+    );
     p.on("error", () => resolve(false));
     p.on("close", (code) => resolve(code === 0));
   });
@@ -798,13 +830,18 @@ async function waitForCredential(
 }
 
 async function readCredentialFile(containerName, credentialPath = CONFIG.credentialPath) {
-  const { stdout } = await execDocker(["exec", containerName, "sh", "-lc", `cat "${credentialPath}"`], { timeoutMs: 10_000 });
+  const quoted = getCredentialCandidatePaths(credentialPath).map(shellQuote).join(" ");
+  const { stdout } = await execDocker(
+    ["exec", containerName, "sh", "-lc", `for f in ${quoted}; do if [ -s "$f" ]; then cat "$f"; exit 0; fi; done; exit 1`],
+    { timeoutMs: 10_000 },
+  );
   return stdout;
 }
 
 async function resetCredential(containerName, credentialPath = CONFIG.credentialPath) {
   try {
-    await execDocker(["exec", containerName, "sh", "-lc", `rm -f "${credentialPath}"`]);
+    const quoted = getCredentialResetPaths(credentialPath).map(shellQuote).join(" ");
+    await execDocker(["exec", containerName, "sh", "-lc", `rm -f ${quoted}`]);
     log.ok(`Reset credential at ${credentialPath}`);
   } catch (err) {
     log.warn(`resetCredential failed: ${err.message}`);

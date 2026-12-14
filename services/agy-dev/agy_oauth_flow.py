@@ -112,6 +112,16 @@ INELIGIBLE_PATTERNS = (
     "verify your account to continue",
 )
 
+# Nhãn lựa chọn Google login trên màn hình "Select login method:" của agy -i:
+#   <= 1.5.4 : "1. Google OAuth"
+#   >= 1.5.30: "1. Continue with Google"
+GOOGLE_LOGIN_MENU_OPTIONS = (
+    "google oauth",
+    "continue with google",
+    "sign in with google",
+    "login with google",
+)
+
 LOCATION_PATTERNS = (
     "not currently available in your location",
     "user location is not supported for the api use",
@@ -174,6 +184,31 @@ STALE_CREDENTIAL_MARKERS = (
 )
 
 DEFAULT_CREDENTIAL_PATH = os.path.expanduser("~/.gemini/antigravity-cli/antigravity-oauth-token")
+CREDENTIAL_FALLBACK_FILENAMES = (
+    "antigravity-oauth-token-unified",
+    "antigravity-oauth-token",
+    "antigravity-unified-oauth-token",
+    "antigravity-unified",
+)
+
+
+def resolve_credential_path(primary_path: str):
+    """Return the first existing non-empty credential file path (legacy or unified)."""
+    candidates = []
+    if primary_path:
+        candidates.append(primary_path)
+    base_dir = os.path.dirname(primary_path or DEFAULT_CREDENTIAL_PATH)
+    for name in CREDENTIAL_FALLBACK_FILENAMES:
+        p = os.path.join(base_dir, name)
+        if p not in candidates:
+            candidates.append(p)
+    for path in candidates:
+        try:
+            if os.path.isfile(path) and os.path.getsize(path) > 0:
+                return path
+        except OSError:
+            pass
+    return None
 
 
 def emit_marker(name: str, value: str) -> None:
@@ -450,7 +485,7 @@ def main():
 
     # ─── Eligibility mode: no PTY, use agy's non-interactive print mode ────────
     if args.mode == "eligibility":
-        if not os.path.exists(args.credential_path):
+        if not resolve_credential_path(args.credential_path):
             emit_marker("FLOW_ERROR", "credential_missing_or_expired")
             return 2
         final_status, final_error = run_print_probe(
@@ -490,7 +525,12 @@ def main():
     seen_urls = []
     oauth_url = None
     verify_url = None
+    verify_seen_at = None
+    ineligible_seen_at = None
+    credential_detail_emitted = False
     menu_done = False
+    menu_seen_at = None
+    menu_diag_emitted = False
     login_needed = False
     code_prompt_seen = None
     code_sent = False
@@ -565,6 +605,7 @@ def main():
                     emit_marker("FLOW_STATUS", "oauth_url_ready")
                 if verify_url is None and is_verify_url(u):
                     verify_url = u
+                    verify_seen_at = time.time()
                     emit_marker("VERIFY_URL", u.decode("utf-8", "replace"))
                     emit_marker("FLOW_STATUS", "verification_required")
                     final_status = "verification_required"
@@ -578,17 +619,30 @@ def main():
 
         text = strip_ansi(bytes(raw))
         low = text.lower()
-        credential_present = os.path.exists(args.credential_path)
+        resolved_cred = resolve_credential_path(args.credential_path)
+        credential_present = resolved_cred is not None
+        if credential_present and not credential_detail_emitted:
+            credential_detail_emitted = True
+            emit_marker("FLOW_DETAIL", f"credential_path={resolved_cred}")
 
         # Login mode: select Google OAuth only when AGY explicitly shows the menu.
         if not menu_done and (
             "select login method" in low or "select a login method" in low
-        ) and "google oauth" in low:
-            login_needed = True
-            time.sleep(0.4)
-            send(b"\r")
-            menu_done = True
-            emit_marker("FLOW_STATUS", "oauth_selected")
+        ):
+            if menu_seen_at is None:
+                menu_seen_at = time.time()
+            if any(opt in low for opt in GOOGLE_LOGIN_MENU_OPTIONS):
+                login_needed = True
+                time.sleep(0.4)
+                send(b"\r")
+                menu_done = True
+                emit_marker("FLOW_STATUS", "oauth_selected")
+            elif not menu_diag_emitted and time.time() - menu_seen_at > 2.0:
+                menu_diag_emitted = True
+                snippet = " | ".join(
+                    line.strip() for line in text.splitlines() if line.strip()
+                )[-240:]
+                emit_marker("FLOW_DETAIL", f"login_menu_unrecognized: {snippet}")
 
         # Feed auth code through the code file. With --code-file we NEVER fall
         # back to blocking stdin; the web backend can create the file later.
@@ -654,6 +708,25 @@ def main():
             emit_marker("FLOW_ERROR", final_error)
             break
 
+        # agy >= 1.5.30 (unified_oauth): khi tài khoản cần verify, màn hình
+        # "Select plan" in URL #2 ngay trong PTY nhưng CHƯA ghi file credential.
+        # Dừng sớm sau 1.5s để không chờ tới mốc 60s rồi ghi đè thành
+        # credential_missing_or_expired.
+        if verify_url is not None and verify_seen_at is not None \
+                and time.time() - verify_seen_at > 1.5:
+            break
+
+        # Nếu màn hình Select plan báo ineligible nhưng không có verify URL
+        # nào xuất hiện trong 3s, thoát gọn với lý do rõ ràng.
+        if code_sent and verify_url is None and not credential_present \
+                and any(p in low for p in INELIGIBLE_PATTERNS):
+            if ineligible_seen_at is None:
+                ineligible_seen_at = time.time()
+            elif time.time() - ineligible_seen_at > 3.0:
+                final_error = "eligibility_failed_without_verify_url"
+                emit_marker("FLOW_ERROR", final_error)
+                break
+
         # The credential is the goal of the login phase. Once it exists (and any
         # immediate onboarding screens have been handled), stop the PTY session
         # and run the eligibility probe in non-interactive print mode.
@@ -665,8 +738,8 @@ def main():
                 break
 
         # Code exchange finished without producing a credential.
-        if code_sent and not credential_present and code_sent_at is not None \
-                and time.time() - code_sent_at > 60:
+        if code_sent and not credential_present and verify_url is None \
+                and code_sent_at is not None and time.time() - code_sent_at > 60:
             final_error = "credential_missing_or_expired"
             emit_marker("FLOW_ERROR", final_error)
             break
@@ -682,7 +755,7 @@ def main():
     # Abandon the TUI session and run the official eligibility probe.
     if final_status is None and final_error is None:
         time.sleep(1.0)
-        if os.path.exists(args.credential_path):
+        if resolve_credential_path(args.credential_path):
             final_status, final_error = run_print_probe(
                 agy, probe_token, probe_prompt, args.timeout, args.verify_wait, args.mode
             )
